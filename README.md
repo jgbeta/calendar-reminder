@@ -57,6 +57,8 @@ This step is required before you can create credentials.
 
 > The "Test users" step is required because the app is in testing mode. Only the email addresses you add here can authenticate.
 
+> **Testing mode tokens expire after 7 days.** Google revokes the refresh token of an External app in testing mode a week after it is issued, and the bot then fails with `invalid_grant`. For a long-running bot, click **Publish app** on the consent screen and re-run the bootstrap step (Google shows an "unverified app" warning at sign-in, which is fine for a personal app), or use **Internal** user type on a Google Workspace account.
+
 ### 1.4 Create OAuth credentials
 
 1. Go to **APIs & Services → Credentials**
@@ -131,7 +133,8 @@ Place `credentials.json` (from Part 1) in this directory.
 ### 3.2 Install dependencies
 
 ```bash
-pip install -r requirements.txt
+pip install -r requirements.txt   # exact, hash-checked versions (same as the Docker image)
+pip install --no-deps -e .        # the bot itself, for the calendar-slack-bot command
 ```
 
 ### 3.3 Generate your Google token (one-time, requires a browser)
@@ -160,18 +163,19 @@ Open `.env` and fill in your values:
 
 ```env
 HEADLESS=true
-GOOGLE_CREDENTIALS_PATH=/run/secrets/google_credentials.json
 GOOGLE_TOKEN_PATH=/data/token.json
-GOOGLE_SYNC_STATE_PATH=/data/google-sync-state.json
 CALENDAR_BOT_DB_PATH=/data/calendar-bot.sqlite
 SLACK_BOT_TOKEN=xoxb-your-token-here
-SLACK_DM_CHANNEL_ID=C09CPUB59B4
-SLACK_MENTION_USER_ID=U079MLMM1CK
+SLACK_DM_CHANNEL_ID=C0123456789
+SLACK_MENTION_USER_ID=U0123456789
 IGNORED_CREATOR_EMAILS=your.email@company.com,noreply@company.com
 CALENDAR_ID=primary
 POLL_SECONDS=60
 NOTIFICATION_HORIZON_DAYS=7
+VALIDATION_SCHEDULE_LOCAL_TIMES=06:00,18:00
+VALIDATION_TIMEZONE=America/Bogota
 SLACK_RATE_LIMIT_WARNING_COOLDOWN_SECONDS=900
+CALENDAR_BOT_BUILD_REF=local
 CALENDAR_BOT_UID=1000
 CALENDAR_BOT_GID=1000
 ```
@@ -182,14 +186,17 @@ CALENDAR_BOT_GID=1000
 | `SLACK_DM_CHANNEL_ID` | Channel to post messages to | Slack web URL (Step 2.4) |
 | `SLACK_MENTION_USER_ID` | Slack user to @-mention | Your Slack profile -> Copy member ID (Step 2.5) |
 | `IGNORED_CREATOR_EMAILS` | Events created by these emails are silently skipped | Your own email; calendar bots; noreply addresses |
-| `GOOGLE_CREDENTIALS_PATH` | Path to the OAuth secrets file in Docker | `/run/secrets/google_credentials.json` from `docker-compose.yml` |
+| `GOOGLE_CREDENTIALS_PATH` | OAuth client secrets file, used only by the one-time browser bootstrap | `credentials.json`; not needed in Docker |
 | `GOOGLE_TOKEN_PATH` | Path for the generated token | `/data/token.json` in Docker |
-| `GOOGLE_SYNC_STATE_PATH` | Legacy JSON state import path | `/data/google-sync-state.json` if upgrading from the old JSON cache |
 | `CALENDAR_BOT_DB_PATH` | SQLite event/reminder state cache | `/data/calendar-bot.sqlite` |
+| `CALENDAR_BOT_HEARTBEAT_PATH` | Liveness file checked by the healthcheck; keep it on tmpfs | `/dev/shm/calendar-bot.heartbeat` (default) |
 | `CALENDAR_ID` | Which calendar to monitor | `primary` for your main Google calendar |
-| `POLL_SECONDS` | How often to check for changes | `60` (once per minute) |
+| `POLL_SECONDS` | How often to check for changes (minimum `10`) | `60` (once per minute) |
 | `NOTIFICATION_HORIZON_DAYS` | How far ahead to send cancellation, reschedule, and reminder notifications | `7` |
+| `VALIDATION_SCHEDULE_LOCAL_TIMES` | Local times when the bot re-validates Google Calendar credentials | `06:00,18:00` |
+| `VALIDATION_TIMEZONE` | IANA timezone for validation schedule calculations | Your local timezone, for example `America/Bogota` |
 | `SLACK_RATE_LIMIT_WARNING_COOLDOWN_SECONDS` | How long to wait before sending one rate-limit warning after Slack throttles the bot | `900` (15 minutes) |
+| `CALENDAR_BOT_BUILD_REF` | Build/version label shown in startup logs and Slack validation messages | `local`, or a git commit like `abc1234` |
 | `CALENDAR_BOT_UID` / `CALENDAR_BOT_GID` | Container user used for the `/data` bind mount | `1000` works for most Linux desktop users |
 | `HEADLESS` | Prevents the bot from opening a browser | `true` for Docker; `false` only for first-time local setup |
 
@@ -206,7 +213,8 @@ CALENDAR_BOT_GID=1000
 Docker keeps the bot running continuously and restarts it automatically if it crashes.
 
 ```bash
-docker compose up -d --build
+CALENDAR_BOT_BUILD_REF=$(git rev-parse --short HEAD 2>/dev/null || echo local) \
+  docker compose up -d --build --force-recreate
 ```
 
 Check that it started correctly:
@@ -214,10 +222,15 @@ Check that it started correctly:
 docker compose logs -f
 ```
 
-You should see:
+You should see startup validation logs and a Slack startup message:
 ```
+INFO calendar_slack_bot.main Calendar bot runtime version=1.0.0 build_ref=abc1234 source=/app/src/calendar_slack_bot/main.py calendar_id=primary notification_horizon_days=7 ...
+INFO calendar_slack_bot.main Google Calendar validation succeeded for calendar primary
+INFO calendar_slack_bot.main Slack message sent: Calendar bot started. Version `1.0.0` build `abc1234` ...
 INFO calendar_slack_bot.sync Calendar sync returned N events; next_sync_token present
 ```
+
+On startup, the bot posts one validation message to the configured Slack channel. If Google credentials fail, it sends a Slack warning when Slack delivery is still available, keeps the container alive, and retries on the normal poll loop. The `build_ref`, source path, and `notification_horizon_days` log line are there to confirm the running container is actually using the rebuilt image.
 
 To stop:
 ```bash
@@ -237,8 +250,19 @@ Press `Ctrl-C` to stop. The bot loads `.env` automatically on startup.
 | What changed | Command |
 |---|---|
 | `.env` only | `docker compose up` (no rebuild needed) |
-| Any `.py` file, `pyproject.toml`, or `requirements.txt` | `docker compose up --build` |
+| Any `.py` file, `pyproject.toml`, or `requirements.txt` | `CALENDAR_BOT_BUILD_REF=$(git rev-parse --short HEAD 2>/dev/null || echo local) docker compose up -d --build --force-recreate` |
 | Just restart | `docker compose restart calendar-slack-bot` |
+
+### Updating dependencies
+
+`requirements.txt` is a lock file: every package is pinned to an exact version with its hashes, so every build installs the same code. Change version ranges in `pyproject.toml`, then regenerate the lock with [uv](https://docs.astral.sh/uv/):
+
+```bash
+uv pip compile pyproject.toml --universal --python-version 3.11 --generate-hashes \
+  --exclude-newer $(date -d '14 days ago' +%F) -o requirements.txt
+```
+
+`--exclude-newer` skips releases younger than two weeks, so a broken or compromised new release is less likely to reach the server. The Docker base image is pinned by digest in `Dockerfile`; to pick up Python and Debian security fixes, update the tag and digest from [Docker Hub](https://hub.docker.com/_/python/tags), then rebuild.
 
 ---
 
@@ -276,6 +300,8 @@ Monday, June 01, 2026 at 03:00 PM
 The bot skips:
 - All-day events (no specific start time)
 - Events created by addresses in `IGNORED_CREATOR_EMAILS`
+- Meetings you declined (tentative and unanswered invites still get reminders)
+- Calendar entries that are not meetings: working location, focus time, out of office, birthdays
 - Events that have already started
 - Cancellation, reschedule, and reminder notifications for events beyond `NOTIFICATION_HORIZON_DAYS`
 
@@ -295,14 +321,44 @@ This is normal when Google expires a sync token after inactivity. The bot keeps 
 **`Failed to post Slack message`**
 Usually a bad or expired `SLACK_BOT_TOKEN`. Verify the token in your Slack app settings (OAuth & Permissions). Also check that the bot was invited to the channel with `/invite @your-bot-name`.
 
-**`Slack rate-limited calendar bot notifications; suppressing the current burst`**
-Slack rejected a burst of messages. The bot stops sending normal notifications for the current burst, records the number suppressed in SQLite, and later sends one warning after `SLACK_RATE_LIMIT_WARNING_COOLDOWN_SECONDS`. It does not retry the suppressed post.
+**`Google Calendar validation failed`**
+The bot could not use the configured OAuth token against the monitored calendar. Check `GOOGLE_TOKEN_PATH`, re-run the bootstrap step if needed, and confirm `CALENDAR_ID` is accessible to that Google account.
+
+When the token expires or is revoked, Slack gets one alert within a poll of it happening (Google refreshes the access token hourly, and the first failed refresh triggers it). If the error is `invalid_grant`, the alert includes the fix: re-run `scripts/bootstrap_google_token.py`, copy the new `token.json` into `data/`, and restart the container. A "validation recovered" message confirms the new token works.
+
+**`Slack delivery validation failed`**
+The most recent Slack post failed. The status clears on the next successful post. Check `SLACK_BOT_TOKEN`, `SLACK_DM_CHANNEL_ID`, channel membership, and Slack app scopes.
+
+**`Slack rate-limited calendar bot notifications; pausing posts`**
+Slack rejected a message. The bot pauses posting only for the wait Slack asks for (`Retry-After`, or 30 seconds if none is given). Reminders held back during the pause stay pending and are retried on the next poll. Cancellation and reschedule notices from that burst are dropped and counted, and one summary warning is sent after `SLACK_RATE_LIMIT_WARNING_COOLDOWN_SECONDS`.
+
+**`Google Calendar unavailable; next reconnect attempt in N minutes`**
+Google credentials or the API failed. The bot retries after 5, 10, 20, then every 30 minutes instead of every poll, so a broken token does not hammer Google or the disk. Restart the container after fixing `token.json` to retry immediately.
+
+**`Upgraded event cache (added ...); running one full calendar sync`**
+Shown once after upgrading from a version that did not store your RSVP and the event type. The bot re-downloads the calendar once to fill them in; no old cancellations are announced.
+
+**Production logs still show `_post` near the top of `main.py` or `Slack chat.postMessage failed: ratelimited` as an error**
+The container is running an old image. Rebuild with `--force-recreate`, then confirm startup logs show `build_ref` and `notification_horizon_days`.
 
 **Meeting has a Zoom / Teams link but message shows "(no meeting link)"**
 The event must have a `conferenceData` entry, or a URL somewhere in the `location` or `description` field. The bot checks all three automatically. If the link is embedded in an HTML anchor tag in the description, it will still be found.
 
 **Bot sends notifications for events I don't care about**
 Add the event organizer's email to `IGNORED_CREATOR_EMAILS` in `.env`, then restart the container.
+
+---
+
+## Disk writes
+
+The bot is built to stay off the disk when nothing changes:
+
+- SQLite is only written when calendar data or reminder state actually changes. A quiet poll writes nothing.
+- The per-poll heartbeat lives in `/dev/shm` (RAM), and the healthcheck opens the database read-only.
+- SQLite runs with `synchronous=NORMAL` in WAL mode, which fsyncs at checkpoints instead of every commit.
+- Empty syncs log at debug level, and `docker-compose.yml` caps container logs at 3 x 1 MB.
+
+The remaining writes are real state: a few rows per event change or reminder sent, `token.json` on startup, and two validation records a day.
 
 ---
 
@@ -314,12 +370,13 @@ src/calendar_slack_bot/
 ├── auth.py              Headless-safe Google OAuth token loading
 ├── calendar_events.py   Normalizes raw Google Calendar events (Meet, Zoom, Teams, etc.)
 ├── config.py            Environment variable config loader
-├── healthcheck.py       Docker healthcheck for the SQLite heartbeat
+├── healthcheck.py       Docker healthcheck for heartbeat and validation status (read-only)
+├── heartbeat.py         tmpfs heartbeat file written once per poll
+├── validation.py        Google/Slack validation scheduling and messages
 ├── message_rendering.py Formats Slack notification text
 ├── slack_client.py      Slack Web API wrapper
 ├── state_store.py       SQLite event/reminder/sync state cache
-├── sync.py              Google Calendar full/incremental sync client
-└── timer_manager.py     Legacy in-memory timer utility covered by tests
+└── sync.py              Google Calendar full/incremental sync client
 
 scripts/
 ├── bootstrap_google_token.py   One-time OAuth flow (needs a browser)
@@ -333,7 +390,7 @@ data/                    Runtime data directory (token.json, sync state)
 
 ## Security notes
 
-- `credentials.json` and `data/token.json` contain sensitive credentials. Never commit them to git. They are listed in `.gitignore`.
+- `credentials.json` and `data/token.json` contain sensitive credentials. Never commit them to git. They are listed in `.gitignore`. The bot writes `token.json` with mode `0600`.
 - `data/calendar-bot.sqlite` contains cached calendar event metadata, meeting links, and reminder status. Treat it as private runtime data.
 - The bot requests read-only access to your calendar (`calendar.readonly` scope). It cannot create, modify, or delete events.
 - The Slack bot token (`xoxb-...`) has write access to the channel you specify. Keep it secret.

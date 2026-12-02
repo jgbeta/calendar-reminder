@@ -4,7 +4,7 @@
 Run this once from inside the project directory using a Python that has
 google-auth installed (e.g. the original slackbot virtualenv):
 
-    /home/melzar/slackbot/bin/python3 scripts/convert_pickle_token.py
+    /path/to/old-virtualenv/bin/python3 scripts/convert_pickle_token.py
 
 No browser or new OAuth flow is required — it just re-serializes the credentials
 that are already stored in the pickle file.

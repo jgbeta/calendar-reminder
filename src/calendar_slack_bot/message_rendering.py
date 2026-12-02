@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import math
-from datetime import datetime, timedelta
+from datetime import datetime, timezone
 
 from .calendar_events import NormalizedEvent
 
 __all__ = [
     "render_slack_reminder",
     "render_slack_cancelled",
+    "render_slack_cancelled_digest",
     "render_slack_rescheduled",
 ]
 
@@ -43,7 +44,9 @@ def render_slack_reminder(event: NormalizedEvent, minutes_before: int) -> str:
     if event.status == "cancelled":
         raise ValueError(f"Refusing to render reminder for cancelled event {event.id!r}")
 
-    link = event.join_url or event.location or "(no meeting link)"
+    # Links come from invite data anyone can set; escape so they cannot inject
+    # Slack markup such as <!channel> or <https://evil|Join Zoom>.
+    link = slack_escape(event.join_url or event.location or "(no meeting link)")
     return (
         f"Event starting in {minutes_before}m.\n"
         f"{slack_escape(event.title)}\n"
@@ -64,6 +67,23 @@ def render_slack_cancelled(event: NormalizedEvent) -> str:
     )
 
 
+def render_slack_cancelled_digest(events: list[NormalizedEvent], horizon_days: int, *, max_items: int = 10) -> str:
+    """Build one Slack message for a burst of cancellation notices."""
+
+    sorted_events = sorted(events, key=lambda event: event.start or datetime.max.replace(tzinfo=timezone.utc))
+    lines = [f"{len(sorted_events)} events deleted within the next {horizon_days} days."]
+    for event in sorted_events[:max_items]:
+        lines.extend([
+            f"- {slack_escape(event.title)}",
+            f"  By: {slack_escape(event.creator_email or 'unknown')}",
+            f"  {format_start(event.start)}",
+        ])
+    omitted_count = len(sorted_events) - max_items
+    if omitted_count > 0:
+        lines.append(f"...and {omitted_count} more.")
+    return "\n".join(lines)
+
+
 def render_slack_rescheduled(event: NormalizedEvent, old_start: datetime) -> str:
     """Build a reschedule notice with 'pushed back by X' / 'moved up by X' wording."""
 
@@ -73,7 +93,7 @@ def render_slack_rescheduled(event: NormalizedEvent, old_start: datetime) -> str
     else:
         direction = f"Event updated, moved up by {format_time_delta(delta)}."
 
-    link = event.join_url or event.location or "(no meeting link)"
+    link = slack_escape(event.join_url or event.location or "(no meeting link)")
     return (
         f"{direction}\n"
         f"{slack_escape(event.title)}\n"

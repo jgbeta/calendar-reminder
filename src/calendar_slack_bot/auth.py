@@ -1,7 +1,25 @@
 from __future__ import annotations
 
+import logging
+import os
 from pathlib import Path
 from typing import Sequence
+
+logger = logging.getLogger(__name__)
+
+
+def write_private_file(path: Path, text: str) -> None:
+    """Write a secret readable only by the owner (0600), including existing files."""
+
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    try:
+        os.chmod(path, 0o600)
+    except PermissionError:
+        # File owned by another user (e.g. created on the host with sudo): the
+        # write above still succeeded, so never fail a token refresh over this.
+        logger.warning("Could not restrict permissions on %s; run chmod 600 on it", path)
 
 
 def load_google_credentials(
@@ -36,7 +54,7 @@ def load_google_credentials(
 
     if creds and creds.expired and creds.refresh_token:
         creds.refresh(Request())
-        token_path.write_text(creds.to_json(), encoding="utf-8")
+        write_private_file(token_path, creds.to_json())
         return creds
 
     if headless:
@@ -48,5 +66,5 @@ def load_google_credentials(
 
     flow = InstalledAppFlow.from_client_secrets_file(str(credentials_path), list(scopes))
     creds = flow.run_local_server(port=0)
-    token_path.write_text(creds.to_json(), encoding="utf-8")
+    write_private_file(token_path, creds.to_json())
     return creds

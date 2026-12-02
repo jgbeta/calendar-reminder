@@ -1,0 +1,14 @@
+.git
+.env
+credentials.json
+token.json
+slack_bot_token.txt
+data/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+dist/
+build/
+*.egg-info/

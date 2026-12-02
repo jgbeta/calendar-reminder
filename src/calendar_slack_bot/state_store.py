@@ -2,16 +2,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-import json
 import logging
 from pathlib import Path
 import sqlite3
 
-from .calendar_events import NormalizedEvent, safe_normalize_event
+from .calendar_events import NormalizedEvent
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
+# Columns added after v1. Old databases get them via ALTER TABLE on startup.
+EVENT_COLUMNS_ADDED_IN_V2 = ("self_response_status", "event_type")
+# Used when Slack rate-limits without a Retry-After header.
+DEFAULT_SLACK_RETRY_AFTER_SECONDS = 30
 
 
 @dataclass(frozen=True)
@@ -26,19 +29,50 @@ class SlackRateLimitState:
     suppressed_count: int
     warning_after: datetime | None
     last_rate_limited_at: datetime | None
+    # Posting pauses only until here (Slack's Retry-After), not for the warning cooldown.
+    blocked_until: datetime | None = None
+
+
+@dataclass(frozen=True)
+class GoogleValidationState:
+    status: str | None
+    last_checked_at: datetime | None
+    last_success_at: datetime | None
+    last_failure_at: datetime | None
+    last_error: str | None
+    last_alerted_status: str | None
+    last_alerted_at: datetime | None
+
+
+@dataclass(frozen=True)
+class SlackDeliveryValidationState:
+    status: str | None
+    last_checked_at: datetime | None
+    last_success_at: datetime | None
+    last_failure_at: datetime | None
+    last_error: str | None
 
 
 class SQLiteStateStore:
     """SQLite-backed cache for calendar events, reminders, and sync metadata."""
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, *, read_only: bool = False):
         self.path = Path(path)
+        if read_only:
+            # Used by the healthcheck: never creates, migrates, or writes the DB.
+            self.conn = sqlite3.connect(f"{self.path.resolve().as_uri()}?mode=ro", uri=True)
+            self.conn.row_factory = sqlite3.Row
+            self.conn.execute("PRAGMA busy_timeout = 5000")
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(self.path)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.execute("PRAGMA busy_timeout = 5000")
         self.conn.execute("PRAGMA journal_mode = WAL")
+        # In WAL mode NORMAL only fsyncs at checkpoints. The DB cannot corrupt;
+        # a power loss can only drop the last few commits.
+        self.conn.execute("PRAGMA synchronous = NORMAL")
         self._init_schema()
 
     def close(self) -> None:
@@ -68,6 +102,8 @@ class SQLiteStateStore:
                 provider TEXT,
                 dial_in_uri TEXT,
                 creator_email TEXT,
+                self_response_status TEXT,
+                event_type TEXT,
                 first_seen_at TEXT NOT NULL,
                 last_seen_at TEXT NOT NULL,
                 cancelled_at TEXT
@@ -93,15 +129,28 @@ class SQLiteStateStore:
                 ON events(start_utc);
             """
         )
+        self._add_missing_event_columns()
         self.set_meta("schema_version", SCHEMA_VERSION)
         self.conn.commit()
 
+    def _add_missing_event_columns(self) -> None:
+        existing = {row["name"] for row in self.conn.execute("PRAGMA table_info(events)")}
+        missing = [column for column in EVENT_COLUMNS_ADDED_IN_V2 if column not in existing]
+        for column in missing:
+            self.conn.execute(f"ALTER TABLE events ADD COLUMN {column} TEXT")
+        if missing and self.get_sync_token():
+            # Cached events have no RSVP/type data yet; one full sync fills it in.
+            self.conn.execute("DELETE FROM meta WHERE key = 'next_sync_token'")
+            logger.info("Upgraded event cache (added %s); running one full calendar sync", ", ".join(missing))
+
     def set_meta(self, key: str, value: str) -> None:
+        # The WHERE clause skips no-op updates so unchanged values cost no disk write.
         self.conn.execute(
             """
             INSERT INTO meta (key, value)
             VALUES (?, ?)
             ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            WHERE meta.value IS NOT excluded.value
             """,
             (key, value),
         )
@@ -135,6 +184,7 @@ class SQLiteStateStore:
             suppressed_count=self.get_int_meta("slack_rate_limit_suppressed_count"),
             warning_after=parse_dt(self.get_meta("slack_rate_limit_warning_after")),
             last_rate_limited_at=parse_dt(self.get_meta("slack_rate_limit_last_at")),
+            blocked_until=parse_dt(self.get_meta("slack_rate_limit_blocked_until")),
         )
 
     def record_slack_rate_limit(
@@ -145,10 +195,11 @@ class SQLiteStateStore:
         *,
         suppressed_count: int = 1,
     ) -> None:
-        wait_seconds = max(cooldown_seconds, retry_after_seconds or 0)
-        warning_after = when + timedelta(seconds=wait_seconds)
+        retry_after = retry_after_seconds or DEFAULT_SLACK_RETRY_AFTER_SECONDS
+        warning_after = when + timedelta(seconds=max(cooldown_seconds, retry_after))
         total = self.get_int_meta("slack_rate_limit_suppressed_count") + max(suppressed_count, 0)
         self.set_meta("slack_rate_limit_suppressed_count", str(total))
+        self.set_meta("slack_rate_limit_blocked_until", utc_iso(when + timedelta(seconds=retry_after)))
         self.set_meta("slack_rate_limit_warning_after", utc_iso(warning_after))
         self.set_meta("slack_rate_limit_last_at", utc_iso(when))
         self.conn.commit()
@@ -174,6 +225,7 @@ class SQLiteStateStore:
             "DELETE FROM meta WHERE key = ?",
             (
                 ("slack_rate_limit_suppressed_count",),
+                ("slack_rate_limit_blocked_until",),
                 ("slack_rate_limit_warning_after",),
                 ("slack_rate_limit_last_at",),
                 ("slack_rate_limit_last_suppressed_at",),
@@ -181,24 +233,52 @@ class SQLiteStateStore:
         )
         self.conn.commit()
 
-    def write_heartbeat(self, when: datetime) -> None:
-        self.set_meta("heartbeat_at", utc_iso(when))
+    def get_google_validation_state(self) -> GoogleValidationState:
+        return GoogleValidationState(
+            status=text_or_none(self.get_meta("google_validation_status")),
+            last_checked_at=parse_dt(self.get_meta("google_validation_last_checked_at")),
+            last_success_at=parse_dt(self.get_meta("google_validation_last_success_at")),
+            last_failure_at=parse_dt(self.get_meta("google_validation_last_failure_at")),
+            last_error=text_or_none(self.get_meta("google_validation_last_error")),
+            last_alerted_status=text_or_none(self.get_meta("google_validation_last_alerted_status")),
+            last_alerted_at=parse_dt(self.get_meta("google_validation_last_alerted_at")),
+        )
+
+    def record_google_validation(self, status: str, checked_at: datetime, error: str | None = None) -> None:
+        self.set_meta("google_validation_status", status)
+        self.set_meta("google_validation_last_checked_at", utc_iso(checked_at))
+        if status == "ok":
+            self.set_meta("google_validation_last_success_at", utc_iso(checked_at))
+            self.set_meta("google_validation_last_error", "")
+        else:
+            self.set_meta("google_validation_last_failure_at", utc_iso(checked_at))
+            self.set_meta("google_validation_last_error", (error or "")[:500])
         self.conn.commit()
 
-    def read_heartbeat(self) -> datetime | None:
-        value = self.get_meta("heartbeat_at")
-        return parse_dt(value) if value else None
+    def mark_google_validation_alerted(self, status: str, alerted_at: datetime) -> None:
+        self.set_meta("google_validation_last_alerted_status", status)
+        self.set_meta("google_validation_last_alerted_at", utc_iso(alerted_at))
+        self.conn.commit()
 
-    def has_calendar_state(self) -> bool:
-        row = self.conn.execute(
-            """
-            SELECT
-                (SELECT COUNT(*) FROM events) AS events_count,
-                (SELECT COUNT(*) FROM reminders) AS reminders_count,
-                (SELECT COUNT(*) FROM meta WHERE key = 'next_sync_token') AS token_count
-            """
-        ).fetchone()
-        return bool(row["events_count"] or row["reminders_count"] or row["token_count"])
+    def get_slack_delivery_validation_state(self) -> SlackDeliveryValidationState:
+        return SlackDeliveryValidationState(
+            status=text_or_none(self.get_meta("slack_delivery_validation_status")),
+            last_checked_at=parse_dt(self.get_meta("slack_delivery_validation_last_checked_at")),
+            last_success_at=parse_dt(self.get_meta("slack_delivery_validation_last_success_at")),
+            last_failure_at=parse_dt(self.get_meta("slack_delivery_validation_last_failure_at")),
+            last_error=text_or_none(self.get_meta("slack_delivery_validation_last_error")),
+        )
+
+    def record_slack_delivery_validation(self, status: str, checked_at: datetime, error: str | None = None) -> None:
+        self.set_meta("slack_delivery_validation_status", status)
+        self.set_meta("slack_delivery_validation_last_checked_at", utc_iso(checked_at))
+        if status == "ok":
+            self.set_meta("slack_delivery_validation_last_success_at", utc_iso(checked_at))
+            self.set_meta("slack_delivery_validation_last_error", "")
+        else:
+            self.set_meta("slack_delivery_validation_last_failure_at", utc_iso(checked_at))
+            self.set_meta("slack_delivery_validation_last_error", (error or "")[:500])
+        self.conn.commit()
 
     def upsert_event(self, event: NormalizedEvent, seen_at: datetime) -> None:
         values = event_values(event, seen_at)
@@ -207,12 +287,14 @@ class SQLiteStateStore:
             INSERT INTO events (
                 id, status, title, start, start_utc, end, end_utc, is_all_day,
                 join_url, location, calendar_url, updated, provider, dial_in_uri,
-                creator_email, first_seen_at, last_seen_at, cancelled_at
+                creator_email, self_response_status, event_type,
+                first_seen_at, last_seen_at, cancelled_at
             )
             VALUES (
                 :id, :status, :title, :start, :start_utc, :end, :end_utc, :is_all_day,
                 :join_url, :location, :calendar_url, :updated, :provider, :dial_in_uri,
-                :creator_email, :first_seen_at, :last_seen_at, NULL
+                :creator_email, :self_response_status, :event_type,
+                :first_seen_at, :last_seen_at, NULL
             )
             ON CONFLICT(id) DO UPDATE SET
                 status = excluded.status,
@@ -229,6 +311,8 @@ class SQLiteStateStore:
                 provider = excluded.provider,
                 dial_in_uri = excluded.dial_in_uri,
                 creator_email = excluded.creator_email,
+                self_response_status = excluded.self_response_status,
+                event_type = excluded.event_type,
                 last_seen_at = excluded.last_seen_at,
                 cancelled_at = NULL
             """,
@@ -273,16 +357,26 @@ class SQLiteStateStore:
         scheduled_for: datetime,
         updated_at: datetime,
     ) -> None:
+        """Create or update one reminder, writing only when something changed.
+
+        'sent' and 'skipped' are final for a given time. They reopen only when
+        the event moves so that the reminder time is in the future again.
+        """
+
         scheduled_for_iso = utc_iso(scheduled_for)
         updated_at_iso = utc_iso(updated_at)
         row = self.conn.execute(
             """
-            SELECT status FROM reminders
+            SELECT status, scheduled_for FROM reminders
             WHERE event_id = ? AND offset_minutes = ?
             """,
             (event_id, offset_minutes),
         ).fetchone()
-        if row and row["status"] == "sent":
+        unchanged = row is not None and row["scheduled_for"] == scheduled_for_iso
+        if row and row["status"] in {"sent", "skipped", "pending"} and unchanged:
+            return
+
+        if row and (row["status"] == "pending" or (row["status"] in {"sent", "skipped"} and scheduled_for <= updated_at)):
             self.conn.execute(
                 """
                 UPDATE reminders
@@ -320,7 +414,7 @@ class SQLiteStateStore:
                 cancelled_at = ?,
                 last_error = ?,
                 updated_at = ?
-            WHERE event_id = ? AND status != 'sent'
+            WHERE event_id = ? AND status NOT IN ('sent', 'cancelled')
             """,
             (utc_iso(when), reason, utc_iso(when), event_id),
         )
@@ -366,14 +460,16 @@ class SQLiteStateStore:
         self.conn.commit()
 
     def mark_reminder_error(self, event_id: str, offset_minutes: int, error: str, when: datetime) -> None:
+        # Retries repeat every poll; skip the write when the error is unchanged.
         self.conn.execute(
             """
             UPDATE reminders
             SET last_error = ?,
                 updated_at = ?
             WHERE event_id = ? AND offset_minutes = ? AND status = 'pending'
+              AND last_error IS NOT ?
             """,
-            (error[:500], utc_iso(when), event_id, offset_minutes),
+            (error[:500], utc_iso(when), event_id, offset_minutes, error[:500]),
         )
         self.conn.commit()
 
@@ -410,39 +506,6 @@ class SQLiteStateStore:
         self.conn.commit()
 
 
-def migrate_legacy_json_state(path: Path, store: SQLiteStateStore, seen_at: datetime) -> None:
-    """Import the old JSON state file once when the SQLite cache is empty."""
-
-    if store.has_calendar_state() or not path.exists():
-        return
-
-    try:
-        state = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        logger.exception("Failed to read legacy sync state from %s", path)
-        return
-
-    sync_token = state.get("next_sync_token")
-    if sync_token:
-        store.set_sync_token(sync_token)
-
-    imported = 0
-    for raw_event in (state.get("events") or {}).values():
-        if not isinstance(raw_event, dict):
-            continue
-        event = safe_normalize_event(raw_event)
-        if event is None:
-            continue
-        if event.status == "cancelled":
-            store.mark_event_cancelled(event, seen_at)
-        else:
-            store.upsert_event(event, seen_at)
-        imported += 1
-
-    if imported:
-        logger.info("Imported %s events from legacy sync state %s", imported, path)
-
-
 def event_values(event: NormalizedEvent, seen_at: datetime) -> dict[str, object]:
     return {
         "id": event.id,
@@ -460,6 +523,8 @@ def event_values(event: NormalizedEvent, seen_at: datetime) -> dict[str, object]
         "provider": event.provider,
         "dial_in_uri": event.dial_in_uri,
         "creator_email": event.creator_email,
+        "self_response_status": event.self_response_status,
+        "event_type": event.event_type,
         "first_seen_at": utc_iso(seen_at),
         "last_seen_at": utc_iso(seen_at),
     }
@@ -480,6 +545,8 @@ def event_from_row(row: sqlite3.Row) -> NormalizedEvent:
         provider=row["provider"],
         dial_in_uri=row["dial_in_uri"],
         creator_email=row["creator_email"],
+        self_response_status=row["self_response_status"],
+        event_type=row["event_type"],
     )
 
 
@@ -501,3 +568,7 @@ def parse_dt(value: str | None) -> datetime | None:
     if not value:
         return None
     return datetime.fromisoformat(value)
+
+
+def text_or_none(value: str | None) -> str | None:
+    return value or None

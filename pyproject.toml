@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "calendar-bot"
-version = "1.0.0"
+dynamic = ["version"]  # single source: src/calendar_slack_bot/__init__.py
 description = "A modular calendar notification bot. Currently supports Google Calendar and Slack."
 requires-python = ">=3.10"
 dependencies = [
@@ -13,6 +13,7 @@ dependencies = [
     "google-auth-oauthlib>=1.2,<2",
     "slack-sdk>=3.27,<4",
     "python-dotenv>=1.0,<2",
+    "tzdata>=2024.1,<2027",
 ]
 
 [project.scripts]
@@ -21,3 +22,6 @@ calendar-slack-bot-healthcheck = "calendar_slack_bot.healthcheck:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.dynamic]
+version = { attr = "calendar_slack_bot.__version__" }

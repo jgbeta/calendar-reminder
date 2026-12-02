@@ -1,25 +1,32 @@
 services:
   calendar-slack-bot:
     container_name: calendar-reminder
-    build: .
-    restart: always
+    build:
+      context: .
+      args:
+        CALENDAR_BOT_BUILD_REF: ${CALENDAR_BOT_BUILD_REF:-local}
+    # Restarts after crashes and reboots, but stays down after `docker compose stop`.
+    restart: unless-stopped
+    # A poll cycle can be mid-sync when stopped; give it time to finish cleanly.
+    stop_grace_period: 30s
     user: "${CALENDAR_BOT_UID:-1000}:${CALENDAR_BOT_GID:-1000}"
     env_file: .env
     environment:
       PYTHONPATH: /app/src
       HEADLESS: "true"
-      GOOGLE_CREDENTIALS_PATH: /run/secrets/google_credentials.json
       GOOGLE_TOKEN_PATH: /data/token.json
-      GOOGLE_SYNC_STATE_PATH: /data/google-sync-state.json
       CALENDAR_BOT_DB_PATH: /data/calendar-bot.sqlite
+      # tmpfs: the per-minute heartbeat stays in RAM.
+      CALENDAR_BOT_HEARTBEAT_PATH: /dev/shm/calendar-bot.heartbeat
     volumes:
       - ./data:/data
-    secrets:
-      - google_credentials
-
-secrets:
-  google_credentials:
-    file: ./credentials.json
+    # credentials.json is only needed once, by scripts/bootstrap_google_token.py.
+    # Headless runs refresh the token from token.json alone.
+    logging:
+      driver: json-file
+      options:
+        max-size: "1m"
+        max-file: "3"
 
 networks:
   default:

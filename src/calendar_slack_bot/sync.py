@@ -70,7 +70,9 @@ class CalendarSyncClient:
         if not next_sync_token:
             raise RuntimeError("Google Calendar response did not include nextSyncToken on the final page")
 
-        logger.info("Calendar sync returned %s events; next_sync_token present", len(events))
+        # Quiet when nothing changed: an INFO line every poll only grows the log file.
+        log = logger.info if events else logger.debug
+        log("Calendar sync returned %s events; next_sync_token present", len(events))
         return SyncResult(events=events, next_sync_token=next_sync_token)
 
 

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import date, datetime, time, timezone
 from html import unescape
 import logging
@@ -36,14 +36,11 @@ class NormalizedEvent:
     provider: str | None
     dial_in_uri: str | None = None
     creator_email: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        data = asdict(self)
-        for key in ("start", "end"):
-            value = data[key]
-            if isinstance(value, datetime):
-                data[key] = value.isoformat()
-        return data
+    # Your RSVP (accepted, declined, tentative, needsAction); None when you are
+    # not on the guest list, e.g. events on your own calendar with no guests.
+    self_response_status: str | None = None
+    # Google eventType: default, outOfOffice, focusTime, workingLocation, ...
+    event_type: str | None = None
 
 
 def normalize_event(raw_event: dict[str, Any]) -> NormalizedEvent:
@@ -60,20 +57,28 @@ def normalize_event(raw_event: dict[str, Any]) -> NormalizedEvent:
     status = raw_event.get("status", "confirmed")
 
     # Deleted/cancelled events from incremental sync may only contain id/status.
+    # Recurring cancellation payloads can include originalStartTime, which lets
+    # callers apply notification horizon rules even without a cached copy.
     if status == "cancelled":
+        start_obj = raw_event.get("originalStartTime") or raw_event.get("start") or {}
+        end_obj = raw_event.get("end") or {}
+        is_all_day = "date" in start_obj and "dateTime" not in start_obj
         return NormalizedEvent(
             id=event_id,
             status=status,
             title=raw_event.get("summary") or "(cancelled)",
-            start=None,
-            end=None,
-            is_all_day=False,
+            start=parse_google_event_datetime(start_obj),
+            end=parse_google_event_datetime(end_obj),
+            is_all_day=is_all_day,
             join_url=None,
-            location=None,
+            location=raw_event.get("location"),
             calendar_url=raw_event.get("htmlLink"),
             updated=raw_event.get("updated"),
             provider=None,
             dial_in_uri=None,
+            creator_email=(raw_event.get("creator") or {}).get("email"),
+            self_response_status=extract_self_response_status(raw_event),
+            event_type=raw_event.get("eventType"),
         )
 
     start_obj = raw_event.get("start") or {}
@@ -104,7 +109,16 @@ def normalize_event(raw_event: dict[str, Any]) -> NormalizedEvent:
         provider=provider,
         dial_in_uri=extract_dial_in_uri(raw_event),
         creator_email=(raw_event.get("creator") or {}).get("email"),
+        self_response_status=extract_self_response_status(raw_event),
+        event_type=raw_event.get("eventType"),
     )
+
+
+def extract_self_response_status(event: dict[str, Any]) -> str | None:
+    for attendee in event.get("attendees") or []:
+        if attendee.get("self"):
+            return attendee.get("responseStatus")
+    return None
 
 
 def parse_google_event_datetime(value: dict[str, Any]) -> datetime | None:

@@ -32,6 +32,22 @@ class MessageRenderingTests(unittest.TestCase):
         self.assertIn("R&amp;D &lt;sync&gt;", message)
         self.assertNotIn("hangoutLink", message)
 
+    def test_render_escapes_meeting_link_markup(self):
+        raw = {
+            "id": "evil-1",
+            "summary": "Sync",
+            "start": {"dateTime": "2026-05-31T15:00:00Z"},
+            "conferenceData": {
+                "entryPoints": [
+                    {"entryPointType": "video", "uri": "https://evil.example/x|Join Zoom> <!channel"},
+                ]
+            },
+        }
+        message = render_slack_reminder(normalize_event(raw), 30)
+        self.assertNotIn("<!channel", message)
+        self.assertNotIn("|Join Zoom>", message)
+        self.assertIn("&lt;!channel", message)
+
     def test_render_cancelled_shows_old_time(self):
         raw = {
             "id": "cancelled-1",
