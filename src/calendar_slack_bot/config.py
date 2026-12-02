@@ -83,8 +83,20 @@ def read_secret_env_or_file(env_name: str, file_env_name: str) -> str | None:
         return os.getenv(env_name)
     file_path = os.getenv(file_env_name)
     if file_path:
-        return Path(file_path).read_text(encoding="utf-8").strip()
+        try:
+            return Path(file_path).read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise ValueError(f"{file_env_name} could not be read ({exc.strerror}): {file_path}") from exc
     return None
+
+
+def missing_required_settings(config: BotConfig) -> list[str]:
+    missing = []
+    if not config.slack_bot_token:
+        missing.append("SLACK_BOT_TOKEN (or SLACK_BOT_TOKEN_FILE)")
+    if not config.slack_dm_channel_id:
+        missing.append("SLACK_DM_CHANNEL_ID (a C... or D... conversation id)")
+    return missing
 
 
 def parse_local_times(value: str) -> tuple[time, ...]:

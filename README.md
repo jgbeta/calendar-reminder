@@ -309,6 +309,9 @@ The bot skips:
 
 ## Troubleshooting
 
+**`Calendar bot cannot start: ...`**
+A required setting is missing or invalid (for example `SLACK_BOT_TOKEN`), or the `data/` folder is not writable. The message names every problem it found. The container keeps running on purpose, marked unhealthy, so the log window stays readable instead of crash-looping. Fix `.env` (or the container's variables in the Unraid template), then restart the container (`docker compose up -d` picks up `.env` changes).
+
 **`RuntimeError: Missing or invalid Google OAuth token at data/token.json`**
 The token file is missing or expired. Re-run the bootstrap script:
 ```bash

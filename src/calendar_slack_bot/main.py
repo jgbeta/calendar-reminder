@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 import logging
 import math
 import signal
+import sqlite3
 import sys
 import time
 from typing import Any
@@ -13,7 +14,7 @@ from typing import Any
 from . import __version__
 from .auth import load_google_credentials
 from .calendar_events import NormalizedEvent, safe_normalize_event
-from .config import BotConfig, SCOPES, load_config_from_env
+from .config import BotConfig, SCOPES, load_config_from_env, missing_required_settings
 from .heartbeat import write_heartbeat
 from .message_rendering import (
     render_slack_cancelled,
@@ -703,42 +704,81 @@ def log_runtime_config(config: BotConfig) -> None:
     )
 
 
-def main() -> int:
-    load_dotenv_file()
+class StopSignal:
+    """Set by SIGTERM/SIGINT (docker stop, Ctrl+C); sleeps wake up within a second."""
 
+    def __init__(self) -> None:
+        self.stopped = False
+
+    def install(self) -> None:
+        signal.signal(signal.SIGTERM, self._stop)
+        signal.signal(signal.SIGINT, self._stop)
+
+    def _stop(self, signum, frame) -> None:  # noqa: ARG002
+        self.stopped = True
+        logger.info("Received signal %s; stopping", signum)
+
+    def sleep(self, seconds: int) -> None:
+        for _ in range(seconds):
+            if self.stopped:
+                return
+            time.sleep(1)
+
+
+class StartupError(Exception):
+    pass
+
+
+def open_startup_resources(config: BotConfig) -> SQLiteStateStore:
+    missing = missing_required_settings(config)
+    if missing:
+        raise StartupError("Missing required setting(s): " + "; ".join(missing))
+    try:
+        return SQLiteStateStore(config.calendar_bot_db_path)
+    except (OSError, sqlite3.Error) as exc:
+        raise StartupError(
+            f"Cannot open the state database at {config.calendar_bot_db_path}: {exc}. "
+            "Check that the data folder exists and is writable by the container user."
+        ) from exc
+
+
+def wait_after_startup_error(error: Exception, stop: StopSignal) -> int:
+    # Exiting would make Docker restart the container in a loop, and log viewers
+    # that follow a running container (Unraid's "Logs" window) close instantly.
+    # Staying up keeps the reason on screen; the healthcheck reports unhealthy.
+    logger.error("Calendar bot cannot start: %s", error)
+    logger.error(
+        "Fix the setting in .env (or the container's environment variables), then restart "
+        "the container. The bot stays idle until then."
+    )
+    while not stop.stopped:
+        stop.sleep(3600)
+    return 1
+
+
+def main() -> int:
+    stop = StopSignal()
+    stop.install()
+    load_dotenv_file()
     logging.getLogger("googleapiclient.discovery_cache").setLevel(logging.ERROR)
-    config = load_config_from_env()
-    if not config.slack_bot_token:
-        raise RuntimeError("Missing Slack token. Set SLACK_BOT_TOKEN or SLACK_BOT_TOKEN_FILE.")
-    if not config.slack_dm_channel_id:
-        raise RuntimeError("Missing SLACK_DM_CHANNEL_ID. Use a C... or D... conversation id.")
+
+    try:
+        config = load_config_from_env()
+        store = open_startup_resources(config)
+    except (ValueError, StartupError) as exc:
+        return wait_after_startup_error(exc, stop)
 
     log_runtime_config(config)
     slack = SlackMessenger(config.slack_bot_token)
-    store = SQLiteStateStore(config.calendar_bot_db_path)
     started_at = utc_now()
-    runtime = initialize_google_runtime(config, store, slack, started_at, startup=True)
-    reconnect = ReconnectBackoff()
-    if runtime is None:
-        reconnect.record(started_at, ok=False)
-    stopped = False
-
-    def stop(signum, frame):  # noqa: ARG001
-        nonlocal stopped
-        stopped = True
-        logger.info("Received signal %s; stopping", signum)
-
-    signal.signal(signal.SIGTERM, stop)
-    signal.signal(signal.SIGINT, stop)
-
     try:
-        while not stopped:
+        runtime = initialize_google_runtime(config, store, slack, started_at, startup=True)
+        reconnect = ReconnectBackoff()
+        if runtime is None:
+            reconnect.record(started_at, ok=False)
+        while not stop.stopped:
             runtime = run_cycle(config, store, slack, runtime, utc_now(), reconnect)
-
-            for _ in range(config.poll_seconds):
-                if stopped:
-                    break
-                time.sleep(1)
+            stop.sleep(config.poll_seconds)
     finally:
         store.close()
 
